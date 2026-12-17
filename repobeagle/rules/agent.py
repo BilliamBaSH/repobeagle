@@ -1,12 +1,16 @@
 import json
 import os
 import re
+import sqlite3
+import sys
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any
+
+from ..cachefacts import FactCache, digest_bytes, digest_json
 
 # --- cross-module imports ---
 from ..core import (
@@ -930,6 +934,8 @@ MAGIC = [
     (b"\xce\xfa\xed\xfe", "Mach-O binary"),
     (b"\xca\xfe\xba\xbe", "Mach-O universal / Java class"),
     (b"\xfe\xed\xfa\xcf", "Mach-O binary"),
+    (b"\xfe\xed\xfa\xce", "Mach-O binary"),
+    (b"\x00asm", "WebAssembly module"),
 ]
 
 
@@ -1114,7 +1120,17 @@ def check_magic(root, p, findings):
             head = fh.read(4)
     except OSError:
         return False
-    for sig, kind in MAGIC:
+    signatures = list(MAGIC)
+    try:
+        from ..artifacts import NATIVE_MAGIC
+
+        known = {sig for sig, _ in signatures}
+        for sig, fmt in NATIVE_MAGIC:
+            if sig not in known:
+                signatures.append((sig, f"{fmt} binary"))
+    except Exception:
+        pass
+    for sig, kind in signatures:
         if head.startswith(sig) and (sig != b"MZ" or p.suffix.lower() not in (".txt", ".md")):
             findings.append(
                 finding(
@@ -2971,6 +2987,45 @@ def run_agent_checks(root, deadline=None, state=None):
     prose: list[str] = []
     nfiles = 0
 
+    facts = None
+    if (
+        state is not None
+        and state.get("use_facts")
+        and (os.getenv("HOME") or os.getenv("XDG_CACHE_HOME"))
+    ):
+        try:
+            from .. import core
+
+            parser = digest_json(
+                [digest_bytes(Path(f).read_bytes()) for f in (__file__, core.__file__)]
+            )
+            context = digest_json(
+                [
+                    state.get("fact_workspace") or str(Path(root).resolve()),
+                    policy,
+                    workspace,
+                    core.MAX_FILE,
+                ]
+            )
+            facts = FactCache()
+            facts.start_scan()
+        except (sqlite3.Error, OSError, ValueError, TypeError):
+            facts = None
+
+    def text_rules(p, text):
+        check_unicode(root, p, text, findings)
+        check_agent_text(root, p, text, findings)
+        check_exfil(root, p, text, findings)
+        check_patterns(root, p, text, findings)
+        check_mcp(root, p, text, findings)
+        check_tool_poisoning(root, p, text, findings)
+        check_install_hooks(root, p, text, findings)
+        check_markdown_hidden(root, p, text, findings)
+        check_build_hooks(root, p, text, findings)
+        check_workflows(root, p, text, findings)
+        check_chat_template(root, p, text, findings)
+        check_modelfile(root, p, text, findings)
+
     def check_one(p):
         nonlocal privacy_doc
         r = rel(root, p)
@@ -3030,18 +3085,36 @@ def run_agent_checks(root, deadline=None, state=None):
         ):
             if sum(len(x) for x in prose) < 800_000:
                 prose.append(text)
-        check_unicode(root, p, text, findings)
-        check_agent_text(root, p, text, findings)
-        check_exfil(root, p, text, findings)
-        check_patterns(root, p, text, findings)
-        check_mcp(root, p, text, findings)
-        check_tool_poisoning(root, p, text, findings)
-        check_install_hooks(root, p, text, findings)
-        check_markdown_hidden(root, p, text, findings)
-        check_build_hooks(root, p, text, findings)
-        check_workflows(root, p, text, findings)
-        check_chat_template(root, p, text, findings)
-        check_modelfile(root, p, text, findings)
+        # Only rules whose entire input is (relative path, decoded text).
+        # Workspace, dependency graphs, privacy, policy and advisories stay live.
+        if facts is not None:
+            key = (
+                digest_bytes(text.encode()),
+                "agent-text",
+                parser,
+                digest_json([context, r]),
+                sys.version,
+            )
+            try:
+                cached, _ = facts.get_blob_fact(*key)
+            except (sqlite3.Error, OSError, ValueError):
+                cached = None
+            if isinstance(cached, list) and all(
+                isinstance(f, dict) and f.get("file") == r and "severity" in f and "title" in f
+                for f in cached
+            ):
+                findings.extend(cached)
+                facts.stats["hits"] += 1
+            else:
+                facts.stats["misses"] += 1
+                start = len(findings)
+                text_rules(p, text)
+                try:
+                    facts.put_blob_fact(*key, findings[start:], size=len(text))
+                except (sqlite3.Error, OSError, ValueError):
+                    pass
+        else:
+            text_rules(p, text)
         check_auto_map(root, p, findings)
         check_obfuscation_deps(root, p, text, findings)
         if len(text) <= 2_000_000:  # huge/minified files are generated; keep the scan cheap
@@ -3050,26 +3123,31 @@ def run_agent_checks(root, deadline=None, state=None):
             check_privacy_signals(root, p, text, privacy, masks)
 
     skipped_slow: list[str] = []
-    for p in iter_files(root):
-        nfiles += 1
-        if nfiles > 50000:
-            break
-        if deadline is not None and time.monotonic() >= deadline:
-            if state is not None:
-                state["complete"] = False
-            break
-        budget = SCAN_FILE_SECONDS
-        if deadline is not None:
-            budget = max(0.01, min(SCAN_FILE_SECONDS, deadline - time.monotonic()))
-        try:
-            with _scan_alarm(budget):
-                check_one(p)
-        except ScanDeadline:
-            skipped_slow.append(rel(root, p))
+    try:
+        for p in iter_files(root):
+            nfiles += 1
+            if nfiles > 50000:
+                break
             if deadline is not None and time.monotonic() >= deadline:
                 if state is not None:
                     state["complete"] = False
                 break
+            budget = SCAN_FILE_SECONDS
+            if deadline is not None:
+                budget = max(0.01, min(SCAN_FILE_SECONDS, deadline - time.monotonic()))
+            try:
+                with _scan_alarm(budget):
+                    check_one(p)
+            except ScanDeadline:
+                skipped_slow.append(rel(root, p))
+                if deadline is not None and time.monotonic() >= deadline:
+                    if state is not None:
+                        state["complete"] = False
+                    break
+    finally:
+        if facts is not None:
+            facts.end_scan()
+            state["fact_cache"] = {k: facts.stats[k] for k in ("hits", "misses")}
     if skipped_slow:
         if state is not None:
             state["skipped"].extend(skipped_slow)

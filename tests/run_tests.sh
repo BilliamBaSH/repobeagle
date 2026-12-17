@@ -149,6 +149,41 @@ python3 tests/test_suppressions.py || fail=1
 python3 tests/test_policy.py || fail=1
 python3 tests/test_init_html.py || fail=1
 python3 tests/test_card.py || fail=1
+python3 tests/test_safety_fixtures.py || fail=1
+python3 tests/test_safety_contracts.py || fail=1
+python3 tests/test_policy_context.py || fail=1
+python3 tests/test_decisions.py || fail=1
+python3 tests/test_safety_surfaces.py || fail=1
+python3 tests/test_telemetry_parity.py || fail=1
+python3 tests/test_inventory.py || fail=1
+python3 tests/test_workers.py || fail=1
+python3 tests/test_acquire.py || fail=1
+python3 tests/test_model_sources.py || fail=1
+python3 tests/test_serialization.py || fail=1
+python3 tests/test_onnx_inspect.py || fail=1
+python3 tests/test_keras_inspect.py || fail=1
+python3 tests/test_savedmodel.py || fail=1
+python3 tests/test_opaque_models.py || fail=1
+python3 tests/test_get_model.py || fail=1
+python3 tests/test_artifacts.py || fail=1
+python3 tests/test_capability_graph.py || fail=1
+python3 tests/test_sources_dependencies.py || fail=1
+python3 tests/test_npm_acquire.py || fail=1
+python3 tests/test_pypi_acquire.py || fail=1
+python3 tests/test_cargo_acquire.py || fail=1
+python3 tests/test_oci_acquire.py || fail=1
+python3 tests/test_runner_binding.py || fail=1
+python3 tests/test_incremental.py || fail=1
+python3 tests/test_scan_facts.py || fail=1
+python3 tests/test_release_assurance.py || fail=1
+python3 tests/test_release_live.py || fail=1
+python3 tests/test_receipts.py || fail=1
+python3 tests/test_local_inventory.py || fail=1
+python3 tests/test_recheck.py || fail=1
+python3 tests/test_local_watch.py || fail=1
+python3 tests/test_org_policy.py || fail=1
+python3 tests/test_review_regressions.py || fail=1
+python3 tests/test_review_regressions_2.py || fail=1
 tests/test_cleanup.sh || fail=1
 # Determinism: the same fixture must produce identical findings (timings excluded).
 d1=$(mktemp); d2=$(mktemp)
@@ -272,7 +307,7 @@ try:
     call = json.loads(msgs[3]["result"]["content"][0]["text"])
     ok = (set(msgs) == {1, 2, 3, 4, 5, 6}          # malformed line and notification produced no reply
           and init["serverInfo"]["name"] == "repobeagle" and init.get("protocolVersion")
-          and sorted(t["name"] for t in tl) == ["explain_report", "scan_repo", "verify_badge"]
+          and sorted(t["name"] for t in tl) == ["evaluate", "explain_report", "request_state_change", "scan_repo", "verify_badge"]
           and all("inputSchema" in t for t in tl)
           and call["verdict"] == "RED" and call["counts"]["critical"] > 0 and call["findings_total"] > 0
           and msgs[4]["result"].get("isError") is True and msgs[5]["result"] == {}

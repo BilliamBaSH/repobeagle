@@ -44,9 +44,31 @@ def check(name, ok, detail=""):
         fail = 1
 
 
+def _strip_volatile_safety(safety):
+    """Verify host-specific fields before normalizing them and strip evaluation times."""
+    if not isinstance(safety, dict):
+        return safety
+    out = json.loads(json.dumps(safety))
+    arch = os.uname().machine if hasattr(os, "uname") else ""
+    request = out["request"]
+    assert request["target_os"] == sys.platform and request["arch"] == arch, request
+    request.update(target_os="<host-os>", arch="<host-arch>")
+    decisions = out.get("decisions")
+    if isinstance(decisions, dict):
+        for dec in decisions.values():
+            target = dec["required_environment"]["target_platform"]
+            assert target["os"] == sys.platform and target["arch"] == arch, target
+            target.update(os="<host-os>", arch="<host-arch>")
+            if isinstance(dec.get("validity"), dict):
+                dec["validity"].pop("evaluated_at", None)
+    return out
+
+
 def snapshot(d):
     """Canonical, environment-independent view of a report (see docstring)."""
-    meta = d.get("meta") or {}
+    meta = dict(d.get("meta") or {})
+    if "safety" in meta:
+        meta["safety"] = _strip_volatile_safety(meta["safety"])
     findings = [
         f
         for f in (d.get("findings") or [])
@@ -70,9 +92,8 @@ def snapshot(d):
 
 
 def scan(fixture):
-    with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as fh:
-        out = Path(fh.name)
-    try:
+    with tempfile.TemporaryDirectory() as work:
+        out = Path(work) / "report.json"
         r = subprocess.run(
             [
                 sys.executable,
@@ -93,15 +114,16 @@ def scan(fixture):
             timeout=900,
             env=dict(
                 os.environ,
-                XDG_CACHE_HOME=tempfile.mkdtemp(),
+                # Safety evidence includes availability and versions. Keep host
+                # scanners out of this built-in-only snapshot on every machine.
+                PATH=work,
+                XDG_CACHE_HOME=work,
                 BEAGLE_NO_UPDATE_CHECK="1",
                 BEAGLE_TODAY="2026-12-06",
             ),
         )
         assert out.exists() and out.stat().st_size, (r.returncode, (r.stderr or r.stdout)[-500:])
         return json.loads(out.read_text(encoding="utf-8"))
-    finally:
-        out.unlink(missing_ok=True)
 
 
 def main():
