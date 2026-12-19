@@ -235,6 +235,7 @@ repobeagle map <git-url | local-dir | --report r.json> [--strict|--relaxed] [--n
 repobeagle web <http(s):// | file://> [--assets N] [--json out.json]
 repobeagle mcp [--verdict-cache DIR --verdict-key FILE]
 repobeagle scan-worker [--max-requests N]
+repobeagle protect [--out NEW_DIR | --hook CLIENT | --wizard|--install|--status|--rollback --profile DIR [--client CLIENT ...] [--json]]
 repobeagle db [--update] [dir]
 repobeagle --version | version
 repobeagle --list-personas
