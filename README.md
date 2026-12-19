@@ -9,34 +9,41 @@
 
 **Check what a repository, package or model can do before you use it.** RepoBeagle
 shows the decision for your requested action, the evidence behind it and any gaps.
-Default scans are static. Optional execution and tracing require separate consideration.
+Default scans are static; optional execution and tracing require separate consideration.
+README tracks `main`; check `repobeagle --help` and `--version` for what your installed
+release supports. Examples use `python3 -m repobeagle` from this checkout; replace it
+with `repobeagle` when installed. If you installed with `./install.sh`, use
+`repobeagle update`; for other installations, use the original installation method.
 
-## Try a local example
+## Quick start
 
 From this checkout with Python 3.11 or newer, inspect a synthetic npm package.
 
 ```bash
-python3 -m repobeagle scan tests/fixtures/trap-npm --consumer --action install --no-docker --no-trust --no-osv
+python3 -m repobeagle scan tests/fixtures/trap-npm --consumer --action install --no-docker --no-trust --no-osv --no-color
 ```
 
-Expect exit 2. The scanner reads the files without running their install scripts.
+Expect exit 2; the scanner reads files without running install scripts. Abridged actual output:
 
 ```text
 INSTALL · BLOCK
-  Path · package.json:8 invokes [declared] → scripts/setup.js:5 reads [inferred]
+  Summary — Do not install: blocking evidence or policy denied it (REQUIRED_CHECK_FAILED).
+  Decisive evidence:
+    - CRITICAL Code reads secrets/credentials near a network call (scripts/setup.js:5) [static]
+    - HIGH Download-and-execute (pipe to shell) (package.json:8) [static]
+    - CRITICAL npm lifecycle script 'postinstall' runs automatically on install (package.json:8) [static]
+  Confidence — medium: 100.0% of source bytes covered; 3/3 files inspected; tool(s) unavailable or failed: guarddog, semgrep; strongest evidence: static
+  What to do — Resolve the blocking finding(s) or change the requested action; mandatory integrity and policy failures cannot be waived.
+  VERDICT: RED    2 critical / 1 high findings, e.g. npm lifecycle script 'postinstall' runs automatically on install (package.json:8)
 ```
 
-For consumer scans, **ALLOW** (0) applies only to the requested action and its
-conditions. **REVIEW** (1) requires a decision, **BLOCK** (2) stops the action,
-**INSUFFICIENT** (3) means evidence is missing, and exit 4 indicates an error.
-Treat risk colors as a separate summary. Even a GREEN scan can lack installation evidence.
+For consumer scans, **ALLOW** (0) applies only to the requested action and its conditions. **REVIEW** (1) requires a decision, **BLOCK** (2) stops the action, **INSUFFICIENT** (3) means evidence is missing, and exit 4 indicates an error. Treat risk colors as a separate summary; even a GREEN scan can lack installation evidence.
 
 ## Install
 
-Use `./install.sh` for the Docker scanner on Linux or macOS. Light mode uses
-`pipx install .` and available host tools. CI checks the installed CLI in
-`packaging-macos`. For offline builds see `tools/build_binary.sh` and the
-[installation guide](REFERENCE.md#install-dgx-spark--any-linux-arm64-or-x86_64).
+Use `./install.sh` for the Docker scanner on Linux or macOS. Light mode uses `pipx install .` and host tools; offline builds use `tools/build_binary.sh` (CI checks `packaging-macos`). See the [installation guide](REFERENCE.md#install-dgx-spark--any-linux-arm64-or-x86_64).
+
+## Task shortcuts
 
 | Task | Command |
 | --- | --- |
@@ -44,27 +51,94 @@ Use `./install.sh` for the Docker scanner on Linux or macOS. Light mode uses
 | Scan a GitHub repo shorthand | `repobeagle scan owner/repo --json report.json` |
 | Verify a distribution in quarantine | `repobeagle get npm:is-number@7.0.0 --inventory` |
 | Preview a runner request | `repobeagle run --consumer --dry-run -- npx -y cowsay@1.6.0` |
-| Discover supported clients | `repobeagle protect` |
-| Check your scanner installation | `repobeagle doctor` |
 | Rehash local inventory | `repobeagle status --check` |
+| Discover clients | `repobeagle protect` |
+| Diagnose installation | `repobeagle doctor --json` |
+| Check for an update | `repobeagle update --check` |
+| Browse command help | `repobeagle navigate --list` |
+| Explain a stored report | `repobeagle explain report.json --target yellow` |
+| Summarize supply chain | `repobeagle supply-chain report.json --json supply-chain.json` |
+| Compare stored reports | `repobeagle diff report.json report-next.json --min-severity medium` |
+| Review mechanical fixes | `repobeagle fix ./tests/fixtures/trap-gha --dry-run --no-network --patch fix.patch` |
+| Qualify stored evidence | `repobeagle qualify report.json --json qualification.json` |
+| Run persistent scanner | `repobeagle scan-worker --max-requests 1` |
+| Watch local alerts | `repobeagle local-watch --once --offline --state-file watch.json --json watch-result.json` |
+| Run judge benchmark | `repobeagle judge-bench --json bench.json` |
 
-An [optional action judge](REFERENCE.md#optional-action-judge) can escalate a
-consumer review to a block using scanner-owned action/rule meanings and categories
-(never raw code, paths or secrets). It cannot authorize an action.
-`BEAGLE_JUDGE_FORMAT=vllm` opts in to vLLM structured outputs, and
-`repobeagle judge-bench` runs the offline balanced labeled benchmark (real
-endpoints require explicit `--live` or `--url`).
+## Local report workflow
+
+```bash
+python3 -m repobeagle scan ./tests/fixtures/trap-npm --consumer --action install \
+  --no-docker --no-trust --no-osv --no-color --json report.json --progress progress.ndjson
+python3 -m repobeagle scan ./tests/fixtures/trap-gha --no-docker --no-trust --no-osv --no-color --json report-next.json
+python3 -m repobeagle explain report.json --target yellow --json explain.json
+python3 -m repobeagle supply-chain report.json --json supply-chain.json
+python3 -m repobeagle diff report.json report-next.json --min-severity medium --json diff.json
+python3 -m repobeagle qualify report.json --json qualification.json
+```
+
+On these fixtures, the first scan exits 2, the second exits 1, `diff` exits 1 (added findings), and `qualify` exits 1 (unqualified); `explain` and `supply-chain` exit 0.
+
+- Scan targets (`scan`, `privacy`, `map`, `run --repo`, `batch`): `owner/repo`, `github:owner/repo`, GitHub URLs, `hf:owner/model`, or a local path. A local `owner/repo` is ambiguous; use `./owner/repo` or `github:owner/repo`. See [target shorthand](REFERENCE.md#target-shorthand-and-plain-english-output).
+- Get targets (`get`): `npm:pkg@version`, `pypi:pkg==version`, `hf:owner/model`, `docker:registry/repo:tag`, `oci:registry/repo:tag` or `github:owner/repo`. Bare ambiguous names, option-like targets, control characters and traversal segments are rejected.
+- Output: console leads with `Summary`, `Decisive evidence`, `Confidence` and `What to do`; `--verbose` shows the full ledger, `--json FILE` keeps all findings, and `--progress FILE` writes NDJSON events (`start`, `fetched`, `analysis`, `decision`, `report`; `-` for stderr) and resets each scan.
+- `explain` shows thresholds, contributors, confidence, coverage and remediation without re-scanning; `--accept RULE...`, `--target green|yellow` and `--write` plan/write ignore entries; `explain RULE` teaches a rule. See [REFERENCE.md](REFERENCE.md).
+- `supply-chain` summarizes provenance, OSV/offline state, dependency manifests, coverage and decision (invalid input exits 2). `diff` matches rule + file and exits 1 on added findings at/above `--min-severity` (default `medium`); the sample compares unrelated fixtures to show syntax, so diff snapshots of the same target for real use. Version review: `diff <git-url>@<refA> <git-url>@<refB> --min-severity high`.
+- `fix` rewrites only mechanical findings (unpinned `uses:` to a SHA, top-level `permissions: write-all` to `contents: read`). The fixture command shows the permissions diff without external pins and leaves the checkout untouched (only the patch file is written). It never clones or runs code; `--pins FILE` resolves action pins airgapped; scope-level writes stay manual.
+- `qualify` checks a stored report without re-scanning (exit 0 qualified, 1 unqualified, 2 bad input). It never upgrades claims: observation qualification requires stronger isolation (gVisor `runsc` or Kata VM), matching full sha256 image pins, explicit `network: none`, confirmed execution/observation/cleanup, and rejects fallback. See [REFERENCE.md](REFERENCE.md) for limits.
+
+## Operate and automate
+
+- `doctor [--json]` reports Docker image, host tools and issues (exit 1 on issues) without pulling or scanning. `update --check` exits 10/0/1 for update/current/unknown; `navigate [--list] [--once] [--json FILE]` only shows help and never executes.
+- `scan-worker [--max-requests N]` serves NDJSON scan requests over stdio in isolated forked children with fresh policy/environment. It rejects output flags, option-like targets and non-allowlisted `BEAGLE_*` overrides, and installs no daemon. See [REFERENCE.md](REFERENCE.md).
+- `inventory [--db FILE] list|show ID|history|dependencies|import|forget|prune` uses private local SQLite; `get ... --inventory` records acquisitions, `status --check` rehashes copies, and `forget` removes records only. See [REFERENCE.md](REFERENCE.md).
+- `recheck --all|--since|--id [--offline] [--dry-run]` evaluates signed snapshots with deduplicated alerts. `local-watch [--once]` runs a foreground loop with persisted state/history and `dependency_change` alerts (no daemon). External notifications require boolean `true` for `notifications_enabled` and `authorized`, a public HTTPS destination and an adapter; redirects are refused and notes are redacted. See [REFERENCE.md](REFERENCE.md).
+- Native `protect`: `--out DIR` writes templates; `--install`/`--wizard`, `--status` and `--rollback` require an explicit existing `--profile DIR`, merge JSON (refusing non-JSON) and keep private backups/manifest under `.repobeagle-protect/`. Rollback removes only RepoBeagle entries/files and preserves user edits and unrelated empty arrays.
+- Hooks hold common literal shell requests without evaluating command text, can match comments/quotes, miss dynamic/aliased/subprocess/non-shell paths, and are not isolation; malformed hook input fails closed. Test: `printf '%s\n' '{"tool_input":{"command":"npx example"}}' | repobeagle protect --hook codex`. Use a disposable profile:
+
+  ```bash
+  profile=$(mktemp -d)
+  repobeagle protect --install --profile "$profile" --client cursor
+  repobeagle protect --status --profile "$profile" --client cursor --json
+  repobeagle protect --rollback --profile "$profile" --client cursor
+  ```
+
+  See [protection guide](docs/protection.md) for templates, host trust steps and limits. The optional [browser extension](extension/README.md) opens only local report URLs after a click (no page access, content scripts or network).
+- Optional action judge: `scan --consumer --judge` can only escalate REVIEW to BLOCK using scanner-owned static action/rule meanings and categories, never raw commands, paths, input, finding text or secrets; invalid or timed-out replies retain REVIEW. Configure `BEAGLE_JUDGE_URL` (and optional key/model/timeout); `BEAGLE_JUDGE_FORMAT=vllm` opts into vLLM structured outputs. No model is downloaded or started. See [action judge](REFERENCE.md#optional-action-judge).
+- `judge-bench [--json FILE] [--repeats N]` runs the balanced labeled benchmark (offline default; live only with `--live` or `--url`) and reports false/missed blocks, invalid/unavailable/skipped/unsupported counts, contrast/same-action pairs and labeled latency excluding skips. Offline exercises the harness only; live measures agreement with synthetic labels. See [action judge](REFERENCE.md#optional-action-judge).
+
+### Monitoring and worker examples
+
+```bash
+state_dir=$(mktemp -d)
+repobeagle inventory --db "$state_dir/inventory.sqlite3" list
+repobeagle recheck --all --offline --dry-run --inventory-db "$state_dir/inventory.sqlite3" --json "$state_dir/recheck.json"
+repobeagle local-watch --once --offline --inventory-db "$state_dir/inventory.sqlite3" --state-file "$state_dir/watch.json" --json "$state_dir/watch-result.json"
+printf '%s\n' '{"id":1,"target":"./tests/fixtures/trap-npm","args":["--consumer","--action","install","--no-docker","--no-osv","--no-trust","--no-color"]}' | repobeagle scan-worker --max-requests 1
+```
+
+### Judge examples
+
+```bash
+export BEAGLE_JUDGE_URL=http://127.0.0.1:8000/v1
+export BEAGLE_JUDGE_MODEL=your-model
+export BEAGLE_JUDGE_FORMAT=vllm
+repobeagle scan ./tests/fixtures/trap-supply --consumer --action open \
+  --judge --no-docker --no-osv --no-trust --json report.json
+repobeagle judge-bench --live --json bench.json
+```
+
+`BEAGLE_JUDGE_URL` and `BEAGLE_JUDGE_MODEL` apply to both commands; `BEAGLE_JUDGE_FORMAT=vllm` enables vLLM structured outputs for both (omit it for standard OpenAI-compatible endpoints). `judge-bench --live` requires the endpoint; the offline default makes no network calls.
 
 ## Use it as an agent skill
 
-Read [skill/SKILL.md](skill/SKILL.md), review [client setup and enforcement limits](docs/protection.md)
-and use `repobeagle protect --out beagle-config` to generate templates in a fresh directory.
-Nothing is enabled by exporting templates. The [MCP configuration](skill/mcp.json)
-exposes tools agents can call. It does not intercept unrelated operations.
+Read [skill/SKILL.md](skill/SKILL.md), review [client setup and enforcement limits](docs/protection.md) and use `repobeagle protect --out beagle-config` to generate templates in a fresh directory. Nothing is enabled by exporting templates. The [MCP configuration](skill/mcp.json) exposes tools agents can call. It does not intercept unrelated operations.
 
 ## More information
 
 - [Command reference](REFERENCE.md) and [security policy](SECURITY.md)
+- [Consumer decisions and enforcement limits](docs/protection.md)
+- [Browser extension (gated)](extension/README.md)
 - [Safety release notes](docs/safety-release-notes.md) and [privacy](PRIVACY.md)
 - [Local benchmark results](docs/benchmark-linux-arm64.json)
 
