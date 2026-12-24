@@ -2011,6 +2011,8 @@ MASK_KEYS_RE = re.compile(
 
 PII_LOG_RE = re.compile(
     r"(?i)(console\.(log|info|warn|error|debug|trace|table|dir)|\blog(ger)?\.(info|warn|error|debug|exception|critical)|"
+    # Python's logging module. The "(" keeps level names like logging.INFO from matching.
+    r"\blogging\.(?:info|warn(?:ing)?|error|debug|exception|critical)\s*\(|"
     r"\bprint(?:f)?\b|\bputs\b|fmt\.Print|tracing::(info|warn|error|debug)|\blog\.\w+|"
     r"println!|eprintln!|log::(?:info|warn|error|debug)|System\.out\.print|Log\.[dviwe]\s*\(|"
     r"error_log|print_r|var_dump|\bdd\(|logger\.Log|slog\.\w+|zap\.(?:info|warn|error|debug))"
