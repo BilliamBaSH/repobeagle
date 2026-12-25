@@ -2731,12 +2731,14 @@ def check_privacy_signals(root, p, text, privacy, masks):
             target = pii_m or obj_m
             if target is not None:
                 masked = _is_masked_log(line, target.start())
+                # Masked lines get their own title. Findings with the same title are merged and
+                # keep the first severity, so a masked line could hide a later unmasked one.
                 if pii_m:
                     _priv_add(
                         privacy,
                         "pii-log",
                         "info" if masked else "low",
-                        "log line with PII",
+                        "masked log line with PII" if masked else "log line with PII",
                         r,
                         i,
                         line,
@@ -2751,7 +2753,11 @@ def check_privacy_signals(root, p, text, privacy, masks):
                         privacy,
                         "pii-log",
                         "info" if masked else "low",
-                        "logged object likely containing PII",
+                        (
+                            "masked logged object likely containing PII"
+                            if masked
+                            else "logged object likely containing PII"
+                        ),
                         r,
                         i,
                         line,
