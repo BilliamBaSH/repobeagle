@@ -1,11 +1,14 @@
 import base64
+import errno
 import json
 import os
 import platform
 import re
 import shutil
+import stat
 import subprocess
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -115,7 +118,7 @@ def safe_extract(archive, dest):
     Keeps the legacy summary shape while sharing canonical path validation, conflict
     detection, nesting and budget accounting with the artifact adapters.
     """
-    from .artifacts import extract_archive
+    from .artifacts import archive_skill_summary, extract_archive
     from .budgets import Budget
 
     archive = Path(archive)
@@ -142,15 +145,30 @@ def safe_extract(archive, dest):
         "xz": "xz",
         "bz2": "bz2",
     }.get(fmt or "")
+    skills = archive_skill_summary(res)
+    bad_codes = {
+        "bad_zip",
+        "bad_tar",
+        "unreadable",
+        "unsupported_archive",
+        "unsupported_compression",
+        "multi_volume_unsupported",
+        "compressed_stream_error",
+    }
+    malformed = int(res.get("extracted") or 0) == 0 and any(
+        str(g.get("code") or "") in bad_codes for g in (res.get("gaps") or [])
+    )
     return {
         "archive": str(archive),
-        "format": legacy_fmt,
-        "encrypted": bool(res.get("encrypted")),
+        "format": None if malformed else legacy_fmt,
+        "encrypted": bool(skills["encrypted"]),
         "entries": int(res.get("entries") or 0),
         "extracted": int(res.get("extracted") or 0),
         "bytes": int(res.get("bytes") or 0),
-        "truncated": bool(res.get("truncated")),
-        "skipped": list(res.get("skipped") or []),
+        "truncated": bool(skills["truncated"]),
+        "skipped_truncated": bool(skills["skipped_truncated"]),
+        "skipped": skills["skipped"],
+        "skill_dirs": skills["skill_dirs"],
     }
 
 
@@ -385,19 +403,224 @@ def _lfs_prefix(href, headers, n, timeout=30):
     return body
 
 
+# Identities of sparse files whose payload is a remote placeholder. The payload
+# scanner consults this explicit provenance before falling back to extent maps.
+# Keyed by (dev, ino, size, mtime_ns, ctime_ns) and mirrored in a user xattr so
+# the marker survives a separate scan process and goes stale on in-place writes.
+_HEADER_ONLY: dict[tuple[int, int, int, int, int], None] = {}
+_HEADER_ONLY_MAX = 4096
+_XATTR = b"user.repobeagle.header_only"
+
+
+def _header_only_sidecar(p):
+    return Path(p).with_name(Path(p).name + ".repobeagle-header-only")
+
+
+def _write_sidecar(p, marker):
+    sidecar = _header_only_sidecar(p)
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    try:
+        existing = os.lstat(sidecar)
+    except FileNotFoundError:
+        pass
+    except OSError:
+        return False
+    else:
+        if not stat.S_ISREG(existing.st_mode):
+            return False
+    data = marker.encode()[:128]
+    tmp = sidecar.with_name(f".{sidecar.name}.{os.getpid()}.{os.urandom(4).hex()}.tmp")
+    fd = None
+    wrote = False
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow, 0o600)
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return False
+        written = os.write(fd, data)
+        if written != len(data):
+            return False
+        os.fsync(fd)
+        os.close(fd)
+        fd = None
+        os.replace(tmp, sidecar)
+        wrote = True
+    except OSError:
+        wrote = False
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                wrote = False
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+    return wrote
+
+
+def _read_sidecar(p):
+    sidecar = _header_only_sidecar(p)
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    if not nofollow:
+        try:
+            if not stat.S_ISREG(os.lstat(sidecar).st_mode):
+                return None
+        except OSError:
+            return None
+    fd = None
+    try:
+        fd = os.open(sidecar, os.O_RDONLY | nofollow | getattr(os, "O_NONBLOCK", 0))
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > 128:
+            return None
+        data = os.read(fd, 129)
+        if len(data) > 128:
+            return None
+        return data.decode("utf-8").strip()
+    except (OSError, UnicodeDecodeError):
+        return None
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def _establish_provenance(marker_path, xattr_path, st):
+    marker = f"{st.st_size}:{st.st_mtime_ns}"
+    xattr_ok = False
+    if hasattr(os, "setxattr"):
+        try:
+            os.setxattr(xattr_path, _XATTR, marker.encode())
+            xattr_ok = True
+        except (OSError, AttributeError):
+            pass
+    sidecar_ok = _write_sidecar(marker_path, marker)
+    try:
+        st = os.stat(xattr_path)
+    except OSError:
+        pass
+    key = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+    _HEADER_ONLY[key] = None
+    while len(_HEADER_ONLY) > _HEADER_ONLY_MAX:
+        _HEADER_ONLY.pop(next(iter(_HEADER_ONLY)))
+    return (xattr_ok or sidecar_ok), sidecar_ok
+
+
+def _mark_header_only(p, st):
+    durable, _sidecar = _establish_provenance(p, p, st)
+    return durable
+
+
+def is_header_only(path, identity):
+    """True when fetch materialized only the header of this file."""
+    try:
+        key = tuple(int(x) for x in identity[:5])
+    except (TypeError, ValueError, IndexError):
+        return False
+    if len(key) != 5:
+        return False
+    if key in _HEADER_ONLY:
+        return True
+    expected = f"{key[2]}:{key[3]}"
+    if hasattr(os, "getxattr"):
+        try:
+            if os.getxattr(path, _XATTR) == expected.encode():
+                return True
+        except (OSError, AttributeError):
+            pass
+    return _read_sidecar(path) == expected
+
+
 def _sparse_size(p, size):
     """Give a materialized header prefix its declared length without writing the payload.
 
-    The payload checks compare the header's data_offsets with the file size. A sparse
-    truncate makes `stat().st_size` truthful and keeps the download bounded; readers
-    still only load the header they ask for.
+    Expansion and provenance are prepared on a temporary sibling; the original
+    header-only file is replaced only after durable provenance exists. If any
+    step fails, the original file remains intact and the temporary is removed.
     """
+    p = Path(p)
+    tmp = p.with_name(f".{p.name}.{os.getpid()}.{os.urandom(4).hex()}.repobeagle-expand")
+    fd = None
+    created = False
+    sidecar_ok = False
     try:
-        if p.stat().st_size < size:
-            with open(p, "r+b") as fh:
-                fh.truncate(size)
+        before = p.stat().st_size
+        if before >= size:
+            return
+        with open(p, "rb") as src:
+            header = src.read(before)
+        fd = os.open(
+            tmp,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+            0o600,
+        )
+        created = True
+        pos = 0
+        while pos < len(header):
+            written = os.write(fd, header[pos:])
+            if written <= 0:
+                raise OSError(errno.EIO, "short header write")
+            pos += written
+        os.ftruncate(fd, size)
+        os.fsync(fd)
+        tmp_st = os.fstat(fd)
+        os.close(fd)
+        fd = None
+        durable, sidecar_ok = _establish_provenance(p, tmp, tmp_st)
+        if not durable:
+            raise OSError(errno.EIO, "placeholder provenance unavailable")
+        try:
+            os.replace(tmp, p)
+            created = False
+        except OSError:
+            if sidecar_ok:
+                try:
+                    os.unlink(_header_only_sidecar(p))
+                except OSError:
+                    pass
+            raise
     except OSError:
-        pass
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if created:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+        raise
+
+
+def _record_lfs_pointers(dest, work):
+    """Record weight files that are still Git LFS pointers before header materialization.
+
+    Header fetching replaces weight pointers with partial content (GGUF prefix, sparse
+    safetensors), so the per-file check in the scanner can no longer tell the full file
+    was never downloaded. Paths are recorded for the CLI to flag when inside a skill.
+    """
+    from .modelmeta import WEIGHT_EXT, lfs_pointer
+
+    out = []
+    dest = Path(dest)
+    for dp, dns, fns in os.walk(dest, followlinks=False):
+        dns[:] = [d for d in dns if d != ".git"]
+        for fn in fns:
+            p = Path(dp) / fn
+            if p.suffix.lower() not in WEIGHT_EXT:
+                continue
+            try:
+                with open(p, "rb") as fh:
+                    head = fh.read(1024)
+            except OSError:
+                continue
+            if lfs_pointer(head):
+                out.append(p.relative_to(dest).as_posix())
+    (Path(work) / "lfs.json").write_text(json.dumps(sorted(out)))
 
 
 def materialize_model_headers(root, target):
@@ -650,15 +873,15 @@ def fetch_repo(target, work, ref=None, since=None, *, policy_ctx=None, transport
         )
     tmo = int(os.environ.get("BEAGLE_CLONE_TIMEOUT", "1800"))
 
-    def git(args, cwd=None):
+    def git_bytes(args, cwd=None, extra_env=None):
+        """Run git and return raw bytes (no text newline translation, for -z name output)."""
+        run_env = {**env, **extra_env} if extra_env else env
         try:
-            r = subprocess.run(
-                G + args, env=env, cwd=cwd, capture_output=True, text=True, timeout=tmo
-            )
+            r = subprocess.run(G + args, env=run_env, cwd=cwd, capture_output=True, timeout=tmo)
         except subprocess.TimeoutExpired:
             raise SystemExit("git timed out (set BEAGLE_CLONE_TIMEOUT to raise the limit)")
         if r.returncode != 0:
-            err = r.stderr.strip()
+            err = r.stderr.decode("utf-8", "replace").strip()
             if re.search(
                 r"(could not read username|authentication failed|repository not found|terminal prompts disabled)",
                 err,
@@ -670,6 +893,9 @@ def fetch_repo(target, work, ref=None, since=None, *, policy_ctx=None, transport
                 )
             raise SystemExit("git failed: " + err[-500:])
         return r.stdout
+
+    def git(args, cwd=None, extra_env=None):
+        return os.fsdecode(git_bytes(args, cwd=cwd, extra_env=extra_env))
 
     # huggingface.co does not reliably serve promisor (partial-clone) lazy fetches; its trees
     # are small (weights stay LFS pointers), so clone without the blob filter there.
@@ -717,17 +943,43 @@ def fetch_repo(target, work, ref=None, since=None, *, policy_ctx=None, transport
         tip = resolve(ref)
     base = resolve(since) if since else None
     # 3) list files from the tree (no blobs downloaded); archives/binaries are recorded but never fetched
-    names = git(["ls-tree", "-r", "--name-only", tip], cwd=dest).splitlines()
+    tree_raw = os.fsdecode(git_bytes(["ls-tree", "-r", "-z", tip], cwd=dest))
+    names = []
+    symlinks = []
+    gitlinks = []
+    for entry in tree_raw.split("\0"):
+        if not entry:
+            continue
+        meta_part, _, path = entry.partition("\t")
+        fields = meta_part.split()
+        if len(fields) < 2 or not path:
+            continue
+        names.append(path)
+        if fields[0] == "120000":
+            symlinks.append(path)
+        elif fields[0] == "160000":
+            gitlinks.append(path)
     present = set(names)
     binary = lambda n: n.lower().endswith(ARCHIVE_EXT) or Path(n).suffix.lower() in BINARY_EXT
     skipped = [n for n in names if binary(n)]
+    skipped_set = set(skipped)
+    symlink_set = set(symlinks)
+    gitlink_set = set(gitlinks)
+    # Skill roots from the tree listing (a sparse checkout may omit their SKILL.md).
+    skill_dirs = set()
+    for n in names:
+        parts = n.split("/")
+        if parts and parts[-1] in ("SKILL.md", "skill.md"):
+            skill_dirs.add("/".join(parts[:-1]))
     if base:
         # 4a) changed-files scope: materialize only what the diff touched, plus root manifests for context.
         # Renames are followed to their new path and counted; deletions have no content but are recorded.
         tokens = [
             t
-            for t in git(
-                ["diff", "--name-status", "-z", "--diff-filter=AMRD", base, tip], cwd=dest
+            for t in os.fsdecode(
+                git_bytes(
+                    ["diff", "--name-status", "-z", "--diff-filter=AMRDT", base, tip], cwd=dest
+                )
             ).split("\x00")
             if t
         ]
@@ -777,15 +1029,23 @@ def fetch_repo(target, work, ref=None, since=None, *, policy_ctx=None, transport
             return out
 
         auto_map_files = auto_map_modules()
+        skill_roots = [n for n in names if Path(n).name in ("SKILL.md", "skill.md")]
         keep = [
             p
             for p in dict.fromkeys(
-                changed + [c for c in CONTEXT_FILES if c in present] + auto_map_files
+                changed + [c for c in CONTEXT_FILES if c in present] + auto_map_files + skill_roots
             )
             if not binary(p)
         ]
         for i in range(0, len(keep), 100):
-            git(["checkout", "-q", tip, "--"] + keep[i : i + 100], cwd=dest)
+            git(
+                ["checkout", "-q", tip, "--"] + keep[i : i + 100],
+                cwd=dest,
+                extra_env={"GIT_LITERAL_PATHSPECS": "1"},
+            )
+        missing_since = [n for n in keep if not (dest / n).exists() and not (dest / n).is_symlink()]
+        (Path(work) / "unmaterialized.json").write_text(json.dumps(missing_since))
+        _record_lfs_pointers(dest, work)
         headers = materialize_model_headers(dest, target)
         (Path(work) / "scope.json").write_text(
             json.dumps(
@@ -810,15 +1070,77 @@ def fetch_repo(target, work, ref=None, since=None, *, policy_ctx=None, transport
             how += f" + {headers} model header(s) fetched"
         shutil.rmtree(dest / ".git", ignore_errors=True)
         (Path(work) / "skipped.json").write_text(json.dumps(skipped))
+        (Path(work) / "symlinks.json").write_text(json.dumps(symlinks))
+        (Path(work) / "gitlinks.json").write_text(json.dumps(gitlinks))
+        (Path(work) / "skill_dirs.json").write_text(json.dumps(sorted(skill_dirs)))
         return dest, how, tip
     # 4b) full scope: sparse checkout that excludes archives/binaries -> only text/source blobs are downloaded
     pats = ["/*"] + [f"!*{e}" for e in ARCHIVE_EXT] + [f"!*{e}" for e in BINARY_EXT]
     git(["sparse-checkout", "set", "--no-cone"] + pats, cwd=dest)
     git(["checkout", "-q", tip], cwd=dest)
     commit = git(["rev-parse", "HEAD"], cwd=dest).strip()
+
+    # Sparse patterns `!*.bin` also exclude DIRECTORIES whose name ends in a binary/archive
+    # extension, which drops every non-binary file under them (e.g. skills/x/helpers.bin/run.js).
+    # Restore any such file that lives under a skill tree from the object store.
+    def _in_skill_path(n):
+        if "" in skill_dirs or "." in skill_dirs:
+            return True
+        cur = n
+        while True:
+            if cur in skill_dirs:
+                return True
+            i = cur.rfind("/")
+            if i < 0:
+                return False
+            cur = cur[:i]
+
+    missing_skill = []
+    if skill_dirs:
+        restored = 0
+        budget_left = 50 * 1024 * 1024
+        restore_deadline = time.monotonic() + 60
+        for n in names:
+            if n in skipped_set or n in gitlink_set or n in symlink_set:
+                continue
+            if not _in_skill_path(n):
+                continue
+            out_path = dest / n
+            if out_path.exists() or out_path.is_symlink():
+                continue
+            if restored >= 1000 or budget_left <= 0 or time.monotonic() > restore_deadline:
+                missing_skill.append(n)
+                continue
+            try:
+                r = subprocess.run(
+                    G + ["show", f"{tip}:{n}"],
+                    env={**env, "GIT_LITERAL_PATHSPECS": "1"},
+                    cwd=dest,
+                    capture_output=True,
+                    timeout=max(1, min(60, restore_deadline - time.monotonic())),
+                )
+            except (OSError, subprocess.SubprocessError):
+                missing_skill.append(n)
+                continue
+            if r.returncode != 0:
+                missing_skill.append(n)
+                continue
+            data = r.stdout
+            budget_left -= len(data)
+            try:
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                out_path.write_bytes(data)
+                restored += 1
+            except OSError:
+                missing_skill.append(n)
+    (Path(work) / "unmaterialized.json").write_text(json.dumps(missing_skill))
+    _record_lfs_pointers(dest, work)
     headers = materialize_model_headers(dest, target)
     shutil.rmtree(dest / ".git", ignore_errors=True)
     (Path(work) / "skipped.json").write_text(json.dumps(skipped))
+    (Path(work) / "symlinks.json").write_text(json.dumps(symlinks))
+    (Path(work) / "gitlinks.json").write_text(json.dumps(gitlinks))
+    (Path(work) / "skill_dirs.json").write_text(json.dumps(sorted(skill_dirs)))
     how = f"git clone --depth 1 --filter=blob:none{f' @ {ref}' if ref else ''} + sparse checkout ({len(skipped)} archives/binaries listed, not downloaded)"
     if headers:
         how += f" + {headers} model header(s) fetched"
@@ -882,6 +1204,8 @@ def run_in_docker(src, out, jobs=1, fast=False, secrets=False):
         cmd += ["-e", "BEAGLE_FAST=1"]
     if secrets:
         cmd += ["-e", "BEAGLE_SECRETS=1"]
+    if os.environ.get("BEAGLE_TRUSTED_SCANNER_CONFIG", "").lower() in ("1", "true", "yes"):
+        cmd += ["-e", "BEAGLE_TRUSTED_SCANNER_CONFIG=1"]
     cmd += ["-v", f"{src}:/src:ro", "-v", f"{out}:/out:rw", IMAGE, "/src", "/out"]
     r = subprocess.run(cmd, capture_output=True, text=True, timeout=3600)
     try:

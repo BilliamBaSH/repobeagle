@@ -3,7 +3,11 @@
 [Quick start](README.md) · [Consumer decisions and integrations](docs/protection.md)
 
 ## Install (DGX Spark / any Linux, arm64 or x86_64)
-The scanners ship as a prebuilt **public** multi-arch image (no login needed), `ghcr.io/javierbits/repobeagle` (linux/amd64 + linux/arm64). It's built by `.github/workflows/image.yml` on every push to main, on `v*` release tags, weekly, and on manual dispatch. Release tags get `v1.166.0`-style and `stable` tags; main also gets `latest`, `sha-<commit>` and the ISO week (e.g. `2026-W42`). `install.sh` and `repobeagle` default to the image matching the `VERSION` file in the checkout; run `repobeagle --version` to see the installed CLI and image tag.
+The scanners ship as a prebuilt **public** multi-arch image (no login needed), `ghcr.io/javierbits/repobeagle` (linux/amd64 + linux/arm64). It's built by `.github/workflows/image.yml` on every push to main, on `v*` release tags, weekly, and on manual dispatch. Release tags get `v1.166.0`-style and `stable` tags; main also gets `latest`, `sha-<commit>` and the ISO week (e.g. `2026-W42`). `install.sh` and `repobeagle` default to the image matching the `VERSION` file in the installed source; run `repobeagle --version` to see the installed CLI and image tag.
+```bash
+curl -fsSL https://github.com/javierbits/repobeagle/raw/HEAD/install.sh | bash
+```
+The standalone installer downloads the release source into `$BEAGLE_HOME/src` (default `~/.local/share/repobeagle/src`) and writes `~/.local/bin/repobeagle` pointing at it. From a git checkout, run the same options directly:
 ```bash
 git clone https://github.com/javierbits/repobeagle && cd repobeagle
 ./install.sh                   # docker pull ghcr.io/javierbits/repobeagle:<VERSION tag> + install the repobeagle wrapper
@@ -49,14 +53,14 @@ They do not verify signatures, credentials or runtime isolation.
 when an upgrade is available, 0 when current and 1 when the answer is unknown.
 The last case includes GitHub rate limiting.
 
-For an installation made with `./install.sh`, run `repobeagle update`, then
-`repobeagle --version`. The updater fast-forwards the checkout and installs its
-new VERSION, even if the release lookup failed. A stale branch or missing VERSION
-cannot advance the wrapper to an incompatible image. If the wrapper still points
-to an older release after a previous update, run `./install.sh` from the updated
-checkout. Check any explicit `BEAGLE_IMAGE` override first. A successful image
-refresh can remove older version tags from the official repository. Custom images,
-newer tags and the active image are excluded from cleanup.
+For an installation made with `install.sh`, run `repobeagle update`, then
+`repobeagle --version`. A checkout install fast-forwards the checkout and installs
+its new VERSION; a curl install re-downloads the release source. A stale branch or
+missing VERSION cannot advance the wrapper to an incompatible image. If the wrapper
+still points to an older release after a previous update, re-run the installer.
+Check any explicit `BEAGLE_IMAGE` override first. A successful image refresh can
+remove older version tags from the official repository. Custom images, newer tags
+and the active image are excluded from cleanup.
 
 For pipx, pip or standalone binaries, update the package or replace the binary
 through the original installation method.
@@ -65,7 +69,8 @@ through the original installation method.
 The image stays the recommended, hardened path. For hosts that cannot run Docker (CI runners, macOS laptops, airgapped analysis boxes) the scanner is also a normal Python package (stdlib only):
 
 ```bash
-pipx install .                 # or: python3 -m venv .venv && .venv/bin/pip install .
+pipx install .                                              # from a checkout
+pipx install git+https://github.com/javierbits/repobeagle   # without a checkout
 repobeagle scan tests/fixtures/trap-npm --no-docker
 ```
 
@@ -97,6 +102,181 @@ and `--action` values other than `execute` return `ACTION_MISMATCH`. `--repo`
 must match the resolved source. Unsupported skills subcommands, `skills install`
 without a source, `update`/`upgrade`/`sync`, direct download URLs and skills.sh
 packs are refused.
+
+## Default-on gate (`repobeagle on` / `off`)
+
+`repobeagle on` opts into a default-on gate for common fetch, install and run
+tools on Linux and macOS (Windows is unsupported). It is never enabled by
+`install.sh`; run it explicitly. `repobeagle protect` remains the low-level,
+explicit-profile interface for templates and client hooks.
+
+```bash
+repobeagle on [--dry-run] [--no-shell] [--no-hooks] [--client CLIENT ...] [--strict] [--json]
+repobeagle off [--json]
+```
+
+- `on` installs shims for tools present on `PATH` at install time, adds
+  marker-delimited shell blocks, and installs hooks for detected agent clients.
+  It is idempotent. `--dry-run` reports what would change (including planned
+  shell files and detected clients); `--no-shell` skips shell rc edits;
+  `--no-hooks` skips client hooks; `--client` limits hooks to the named
+  clients; `--strict` records strict mode; `--json` emits a
+  `repobeagle-shim-action` document (the coverage document is in
+  `status --json`). Exit 0 = done, 1 = partial (some step failed; retryable),
+  2 = usage.
+- `off` removes the shim directory, our shell marker blocks and rolls back
+  hooks that `on` installed (a hook the user installed earlier with `protect`
+  is left unchanged). It removes only our block: a drifted block is preserved
+  and `off` exits 1, keeping the unresolved items in the manifest so a later
+  `off` can retry. Open shells are told to run `hash -r`.
+- `status` gains a protection section and a JSON `protection` key (schema
+  `repobeagle-protection`, version 1) with active/strict state, each shim's
+  real path, whether it is first on `PATH` and what shadows it, shell block
+  state, hook client state, uncovered gaps and warnings. Existing keys and
+  exit meanings are unchanged; coverage prints even if the inventory database
+  fails.
+
+### Shimmed tools and binding
+
+Shims cover `git`, `npm`, `pnpm`, `yarn`, `npx`, `bunx`, `pip`, `pip3`, `pipx`,
+`uvx`, `cargo`, `hf`, `huggingface-cli`, `modelscope`, `openface`, `skills` and
+`add-skill` when present at `on` time. Non-fetch invocations (for example
+`git status`) pass straight through without starting Python. Bare `yarn` (no
+subcommand, or only options such as `--frozen-lockfile`) is treated as an install;
+`yarn <script>` passes straight through. Every invocation of `npx`, `bunx`, `uvx`,
+`pipx`, `skills` and `add-skill` is checked.
+
+| Tool / command | Assessment | Binding claimed |
+| --- | --- | --- |
+| `git clone` | Resolve source, scan pinned commit | Post-clone `HEAD` must equal the scanned SHA; mismatch exits 2 and says not to use the checkout (it is not deleted). Submodules are not covered. |
+| `npx`, `bunx`, `pnpm dlx`, `yarn dlx`, `uvx`, `pipx run`, `cargo install` | Resolve via `get`, scan the package archive with the matching action (`execute` for runners, `install` for cargo) | Root version pinned; transitive dependencies unbound |
+| `npm`/`pnpm`/`yarn` install/add/link, `pip install`, `pipx install PKG` | Resolve via `get`, scan the package archive with action `install` | Preflight only (arguments that affect saved manifests are not rewritten); transitive dependencies unbound |
+| `hf`, `modelscope`, `openface` downloads/pulls | Resolve HEAD or the given revision, then scan it | Re-resolved after download; movement is reported (exit 0), unavailable exits 3; a full commit revision is immutable and not re-resolved |
+| `skills add` | Scan the skill source | Preflight only |
+
+Bare or lockfile installs (`-r`, lockfile-only), unknown options, local paths,
+git/URL sources and custom registry configuration (`--registry`, `.npmrc`,
+`.yarnrc*`, `bunfig.toml`, `uv.toml`, `.cargo/config*`, `NPM_CONFIG_REGISTRY`,
+`BUN_CONFIG_REGISTRY`, `PIP_INDEX_URL`, `UV_INDEX_URL`, `CARGO_REGISTRIES_*`, pip
+config files) are labelled "not assessed" and proceed without resolving those names
+against public registries. The same applies when a proxy is configured together
+with weakened TLS (`strict-ssl=false`, `ca`, `cafile`, or the pnpm/yarn
+equivalents such as `strictSsl`, `enableStrictSsl` and `httpsCaFilePath`; settings
+may be split across files and environment variables). Transitive dependencies are
+never bound.
+
+### Decisions and exit codes
+
+Shim holds use the same decision vocabulary as scans, independent of the
+engine's own exit status (a Python traceback also exits 1, so only a parsed
+token line can signal a hold):
+
+| Exit | Meaning |
+| --- | --- |
+| 0 | ALLOW / proceed |
+| 1 | REVIEW held (TTY prompt declined or non-TTY run-now hold) |
+| 2 | BLOCK held |
+| 3 | INSUFFICIENT held (strict mode, or run-now REVIEW_REQUIRED) |
+| 4 | ERROR held (strict mode on engine error/timeout) |
+
+Fail-open: an engine error or timeout prints a warning and proceeds, unless
+strict mode is active (`--strict` or `BEAGLE_SHIM_STRICT=1`), which holds
+INSUFFICIENT as 3 and ERROR as 4. BLOCK always holds with exit 2. A held
+command prints `repobeagle: HELD <outcome>`, the reason and the next step.
+
+`BEAGLE_APPROVE=<subject_digest>` releases only REVIEW and
+INSUFFICIENT-REVIEW_REQUIRED for that exact artifact (the decision is logged).
+It never releases BLOCK or strict holds.
+
+### Environment variables
+
+| Variable | Effect |
+| --- | --- |
+| `BEAGLE_STATE_HOME` | State root; shim state lives in `<state>/shims/` |
+| `BEAGLE_APPROVE` | Approve one REVIEW-level artifact by subject digest (logged) |
+| `BEAGLE_SHIM_STRICT` | `1` enables strict mode for shims (same as `--strict`) |
+| `CI` | Set: `on` makes no shell rc edits |
+
+### State files
+
+Under `<state>/shims/` (directories `0700`, data files `0600`):
+
+- `bin/` — generated POSIX sh shims
+- `env.sh` — PATH setup sourced by the shell blocks
+- `manifest.json` — active state, strict flag and installed shims/hooks
+- `log.ndjson` — local log of non-ALLOW decisions only (tool, redacted
+  subject, digest, outcome, binding, reason codes and token kind or hold code);
+  capped at 256 KiB / 200 lines, never sent anywhere
+- `pending/` — pending post-execution verification records
+
+The loop guard is the inherited `BEAGLE_SHIM_SEEN="<real>#<cwd-hash>:<argv-hash>;"`
+environment variable: the shim exports it before every `exec`, and a wrapper that
+re-enters the same tool with the same arguments in the same working directory (same
+process or a child) is skipped in favour of the next real binary on `PATH`. A nested
+call with different arguments or a different directory is still assessed; after 32
+re-entries for one real+cwd pair (a wrapper that rewrites arguments), that binary is
+skipped too. Non-trigger commands check the key in the shell before `exec`.
+
+### Shell files edited
+
+`on` edits the current shell (`$SHELL`; bash when unset or unknown). Run it once
+under each shell you use. Marker blocks use `# >>> repobeagle shims >>>` and
+`# <<< repobeagle shims <<<` and source `env.sh` only if readable:
+
+| Shell | Files |
+| --- | --- |
+| bash | `~/.bashrc`, plus `~/.bash_profile` if present, else `~/.profile` |
+| zsh | `~/.zshrc` and `~/.zprofile` |
+| fish | `~/.config/fish/conf.d/repobeagle.fish` |
+
+Symlinked dotfiles are refused and reported. No rc edits are made when `CI` is
+set; use `--no-shell` and add the printed shim directory to `PATH` yourself.
+
+### Internal protocol
+
+The shims call the internal `_shim` command; it is not a user interface:
+
+```text
+repobeagle _shim check <tool> [--real PATH] [--pid PID] [--tty] [--strict] -- <tool-args...>
+repobeagle _shim verify <id>
+```
+
+`check` builds the full argv (`[tool, *tool-args]`), classifies it and writes
+exactly one token line to stdout; human notices go to stderr. Exit 0 means a
+token was emitted:
+
+```text
+proceed
+pin<TAB><shlex-joined full argv>
+verify<TAB><id>
+skip<TAB><real path>
+hold<TAB><code>
+```
+
+`pin` carries the full argv (including the tool name); the shim drops argv[0]
+after `eval "set -- $A"` so the real tool never sees its own name as an
+argument. `skip` tells the shim to drop that real binary and resolve the next
+one on `PATH`. `verify <id>` exits 0 verified, 2 failed (for example a clone
+`HEAD` moved) and 3 unavailable; the shim exits 2 only when verify exits 2 and
+otherwise keeps the real tool's exit code. A clone that proceeds on REVIEW or
+INSUFFICIENT is verified too.
+
+### Uncovered
+
+The gate is a guardrail, not a sandbox. Always uncovered: absolute paths to
+real tools, reset or replaced `PATH`, activated virtualenv `pip`,
+`python -m pip`, `pip download`/`pip wheel`, later `PATH` prepends (nvm/pyenv
+switching), shell functions and aliases, GUI-launched apps, `uv`, `bun`, `docker`,
+and direct downloads
+(`curl`/`wget`/browser). Static analysis cannot see runtime-only payloads.
+
+### Manual removal
+
+Run `repobeagle off`. If the CLI is unavailable, delete `<state>/shims/` and
+remove the `# >>> repobeagle shims >>>` … `# <<< repobeagle shims <<<` block
+from the shell files listed above, then run `hash -r` in open shells. Client
+hook rollback can be done with `repobeagle protect --rollback --profile DIR`
+or by removing the hook entries RepoBeagle installed.
 
 ## Commit-time gate (`repobeagle hook`)
 `repobeagle hook install` appends a marker-delimited block to the repository's `pre-commit` hook. The block runs `repobeagle hook check`, which materializes the **staged index** with `git checkout-index` into a temp tree and scans that: a staged `curl|sh` blocks, a change that is only in the working tree does not. A pre-existing hook stays in front and still runs.
@@ -237,6 +417,9 @@ repobeagle gate <entries-file> [--baseline old.json] [--json out.json] [--markdo
 repobeagle batch <targets-file> [--jobs N] [--json DIR] [--strict|--relaxed] [--as PERSONA] [scan offline flags]
 repobeagle org <owner> [--local-root DIR] [--out DIR] [--json FILE] [--csv FILE] [--since ORG_JSON] [--max-repos N] [--jobs N] [scan flags]
 repobeagle audit --installed [--root DIR] [--ecosystem npm|pip|cargo] [--pip-json FILE] [--cargo-json FILE] [--npm-root DIR] [--stale] [--no-osv] [--no-scan] [--max-packages N] [--max-repos N] [--json FILE]
+repobeagle audit --skills [--root DIR] [--skills-root DIR ...] [--max-skills N] [--max-skill-bytes N] [--max-skill-files N] [--state FILE] [--no-state] [--no-home] [--no-docker] [--fast] [--jobs N] [--max-seconds S] [--json FILE] [--no-color]
+repobeagle audit-skills [same skills flags]
+repobeagle index --skills [ENTRY...] [--out DIR] [--jobs N] [--cap N] [--sign [--key FILE]] [--rebuild] [--repos FILE] [--no-docker] [--no-osv] [--no-trust] [--timeout S] [--json FILE] [--no-color]
 repobeagle ignore [RULE [--reason TEXT] [--until YYYY-MM-DD]] [--file FILE] [--list] [--report r.json] [--json out.json]
 repobeagle policy [DIR] [--sign | --verify] [--key FILE] [--identity-regexp RE] [--json out.json]
 repobeagle init [dir] [--profile strict|balanced|relaxed] [--badge-branch BRANCH] [--repo OWNER/NAME] [--tools-ref REF] [--dry-run] [--force]
@@ -253,6 +436,8 @@ repobeagle map <git-url | local-dir | --report r.json> [--strict|--relaxed] [--n
 repobeagle web <http(s):// | file://> [--assets N] [--json out.json]
 repobeagle mcp [--verdict-cache DIR --verdict-key FILE]
 repobeagle scan-worker [--max-requests N]
+repobeagle on [--dry-run] [--no-shell] [--no-hooks] [--client CLIENT ...] [--strict] [--json]
+repobeagle off [--json]
 repobeagle protect [--out NEW_DIR | --hook CLIENT|generic | (--wizard|--install|--status|--rollback) --profile DIR [--client CLIENT ...] [--json]]
 repobeagle db [--update] [dir]
 repobeagle --version | version
@@ -551,6 +736,17 @@ The offline analysis is cached by content under `$XDG_CACHE_HOME/repobeagle/resu
 - Known source repositories are batch-scanned for context through the normal `scan` path (`--local-repo-root DIR` scans `DIR/<owner>/<repo>` for mirrors); repo scans are offline stages (`--no-osv --no-trust`) and use the analysis cache. `--no-scan` skips them. Every ecosystem/tool failure (pip missing, registry down, OSV unreachable) degrades to a note; the audit never silently drops a package.
 - Exit code: 2 when any installed package has a vulnerability or a scanned repo is RED, 1 for YELLOW/unknown, 0 for a clean environment; `--json` carries per-package `vulnerabilities`, `stale/latest_version` and `repo_scan`, plus notes and the caps. This is a point-in-time report of installed state, not a signed scan of a commit.
 
+### Skills firewall: installed skills and index
+
+`repobeagle audit --skills` (alias `repobeagle audit-skills`) audits agent skills already installed on the machine: every tree containing `SKILL.md` or `skill.md`. It is a static scan per skill and never executes skill code. Discovery looks under `--root` (default `.`) for project roots `.claude/skills`, `.agents/skills`, `.cursor/skills`, `.codex/skills`, `.gemini/skills`, `.openclaw/skills` and `.omp/skills`, plus user roots `~/.claude/skills`, `~/.agents/skills`, `~/.cursor/skills`, `~/.codex/skills`, `~/.gemini/skills`, `~/.openclaw/skills`, `~/.omp/skills` and `~/.config/opencode/skills` unless `--no-home`. Each skill is scanned in consumer mode with the cache disabled (`--consumer --no-cache`), so the skill's own `.repobeagleignore` and `.repobeagle.yml` cannot suppress or downgrade findings.
+
+- `--skills-root DIR` (repeatable) scans only those roots and overrides discovery; a missing explicit `DIR` exits 2. Discovery is bounded and recursive (depth 6): a directory containing `SKILL.md`/`skill.md` is a skill and is not descended into; a skill directory named `build`/`dist`/`target` is still found; symlinked directories are never descended into (a symlinked directory that itself holds a regular `SKILL.md` is still a skill); a symlinked `SKILL.md` is not followed. A skill under a skipped directory (e.g. `dist/x/SKILL.md`) is still found by a bounded 2000-entry search that skips only `.git` and fails closed (symlinked `SKILL.md`, unreadable directory, or hitting the limit marks discovery incomplete). `--max-skills N` caps enumerated skills (default 100). Incomplete discovery (depth cap, unreadable directory, symlinked `SKILL.md`, `--max-skills` truncation) is recorded in `notes` and `meta.discovery_incomplete` and floors the overall verdict at YELLOW. `--max-skill-bytes N` (default 512 MiB) and `--max-skill-files N` (default 20000) bound each skill tree: preflight counts every regular file under the skill except `.git/` (including `node_modules`, `venv`, `.venv`, `.tox`, `__pycache__`, `.mypy_cache` and build dirs), and the skill digest covers the same set. An oversized tree is not digested or scanned and is reported `verdict: "unknown"`, `skipped: true` with a `reason` and bounded stats (fail closed). `--jobs N` sets skill scan concurrency (default 2), `--max-seconds S` sets the per-skill scan budget, `--json FILE` writes the result, and `--no-color` disables colour. Skill audits always run the static local scan (`--fast --no-docker --no-osv --no-trust`); `--no-docker`/`--fast` are accepted for parity with `scan`.
+- A scan that could not inspect all of a skill's content is incomplete, not clean: `meta.complete` false, or oversize/unreadable files inside the skill tree (`meta.coverage.skill_skipped.oversize`/`unreadable`), or skill-payload scan gaps (e.g. the `node_modules` text budget, symlinks inside the skill tree, an unreadable or magic-mismatched file) mark the skill `incomplete: true` with a `reason` and floor its verdict at YELLOW. Within a skill tree, `venv`/`.venv`/`.tox`/`__pycache__`/`.mypy_cache` and `node_modules` files are scanned and hashed by the normal rules (not only the skill-specific checks), and `node_modules` content (including nested `node_modules`) is covered by the skill digest, the analysis-cache key and the per-file fact-cache context. A file inside the skill tree that cannot be read as text (NUL bytes, oversize, unknown binary type) is recorded as a skill gap, not silently skipped; media/weight extensions are exempt only when their magic bytes match, and a weight-like file that decodes as text is scanned by the text rules. Symlinks inside a skill tree are never followed: each one is recorded as a skill gap, and the link path plus its target are hashed by the skill digest, the local pin and the analysis/fact cache keys; git-sourced skills record symlink modes (`120000`) from `git ls-tree`, and any archive member inside a skill that was not extracted (symlink, duplicate, unsafe path, oversize, encrypted, truncated extraction, or a full skip list, including inside nested archives) marks the scan incomplete. Media/weight-prefixed binaries that cannot be read as text are scanned through a bounded NUL-stripped lossy decode (first 256 KiB, run through the pattern, exfiltration and skill rules; anything past the bound becomes a skill gap, so large real media inside a skill makes it incomplete/YELLOW). A ZIP container appended to a non-weight file is always a skill gap; a ZIP-based weight container is a gap when it carries a payload member (script/binary/archive extensions) or has a malformed central directory, so a valid header cannot hide a shell polyglot or an appended payload. A Git LFS pointer inside a skill is a skill gap (the clone keeps pointers, not content; weight pointers replaced by header materialization are recorded before replacement and flagged too), and a git submodule inside a skill is a skill gap (not inspected). Full git scans restore non-binary files under skill trees that sparse-checkout excluded because a parent directory name ended in a binary/archive extension (bounded to 1000 files, 50 MiB and 60 s; anything beyond or failed is recorded as unmaterialized and marks the scan incomplete; skill roots come from the tree listing, so a skill whose `SKILL.md` was excluded or is a symlink is still reported incomplete, though the `skill-*` rules need an on-disk `SKILL.md` to run). `scan` also marks the scan incomplete when a skill exists under a skipped directory (e.g. `node_modules/x/SKILL.md`, `.venv/x/SKILL.md`, `dist/node_modules/x/SKILL.md`) — the search under skipped directories is bounded at 200000 entries and an exhausted or unreadable search also marks the scan incomplete — or when a requested skill selector is unresolved; `--since` treats type changes (`T`) as changed files, checks out changed paths with literal pathspecs and records any path missing on disk as unmaterialized (incomplete when under a skill). `.git/` inside a skill is excluded from the digest and preflight and is not scanned for local directories; an archive target containing a skill with a `.git` directory marks the scan incomplete (distributed archives have no need for it), and a scan whose git skill files could not be materialized is not stored in the analysis cache.
+- Digest state detects changes between runs: `--state FILE` selects the state file (default user cache `~/.cache/repobeagle/skills-audit.json`) and `--no-state` neither reads nor writes it. Each skill reports `changed`, `new`, `regression` (a changed skill whose verdict worsened, e.g. GREEN→YELLOW or GREEN→RED), `previous_digest` and `previous_verdict`. Skipped/errored skills are excluded from state updates and regression ranking. A non-UTF-8 file name cannot abort the audit (paths are encoded with `os.fsencode`), and a per-skill failure becomes an `error` entry.
+- Exit codes: 0 GREEN, 1 YELLOW, 2 RED (and 2 for invalid input such as a missing `--skills-root`). Fail closed: any skipped/unknown skill, incomplete discovery or incomplete skill scan makes the overall verdict YELLOW (exit 1) when no known skill is RED. `--json` emits `kind: "audit-skills"`, `verdict`, `counts` (including `skipped`/`unknown`), `notes`, `meta` (including `max_skill_bytes`/`max_skill_files`, `discovery_incomplete`) and `skills[]`, where each skill carries `name`, `path`, `root` (the discovery root), `digest` (null when skipped), `verdict`, `counts`, `findings`, `changed`, `new`, `regression`, `previous_digest`, `previous_verdict`, and when applicable `skipped`, `incomplete`, `reason` or `error`. The rules are listed under [skills firewall rules](FEATURES.md#skills-firewall-rules-and-commands).
+
+`repobeagle index --skills` builds a SHA-pinned skills index from skills.sh URLs (`https://skills.sh/<owner>/<repo>[/<skill>]`, `https://skills.sh/site/<host>/<skill>`) or local skill directories. GitHub sources are pinned to the commit SHA, local directories to a content digest covering every regular file except `.git/` (including `node_modules`), and URL sources to the report's `meta.artifact_digest` (an unstable meta-hash is never used as a pin). Stored reports are reused only when they are validated (path inside the output tree, filename `@sha` equals `meta.index.sha`, slug/kind/selector consistent, `meta.index.version`/ruleset/ruleset version/profile match, `meta.complete` true); URL entries are never skipped before scanning, and a GitHub entry whose `ls-remote` fails is not reused. Incomplete reports are still published with `complete: false` (and a visible `(incomplete)` marker in the HTML), so a partial RED scan never disappears from the index, but they are never reused as current. `--rebuild` and `--repos FILE` behave as on the repository index. Outputs live under `<out>/skills/` (default `--out public`): `index.json` is the feed (`entry`, `slug`, `selector`, `kind`, `target`, `sha`, `digest`, `verdict`, `complete`, `counts`, `findings_count`, `rules`, `report`, `signed`, `scanned_at`), `index.html` is a static table, and `results/<owner>/<name>@<sha>.json` holds the reports. `--sign` signs reports with Sigstore/cosign (keyless under GitHub OIDC, or `--key FILE` private key; the public key is derived with `cosign public-key` for verification), `--profile` selects the scan profile (default `balanced`), `--privacy-only` is rejected, `--jobs N` sets parallelism (default 4), `--cap N` caps entries (default 1000, 0 = no cap), `--json FILE` writes the run summary, `--timeout S` sets the per-scan timeout; `--no-docker` runs the local scanner (otherwise the pinned Docker image is used when available), and `--no-osv`/`--no-trust` are accepted for parity (skill scans always run the static scan without OSV or trust lookups). Each scan runs with `--consumer --no-cache`, so the skill's own ignore/config files cannot suppress or downgrade findings (target `hosts` in `.repobeagle.yml` are ignored too). It exits 0 when at least one entry was scanned or reused, 1 when every entry failed or nothing was published. `scan` and `run --dry-run -- npx skills add <source>` continue to resolve skills.sh and skills CLI sources; the skills firewall adds installed-skill auditing, the public skills index and the IOC rules.
+
 `repobeagle gate <entries-file>` scans every entry a directory lists — MCP registry, agent-skill catalog, awesome-list — and emits a per-entry verdict for the directory's CI. The file is one `owner/repo`, git URL or local path per line (`#` comments; JSON list or `{"entries": [...]}` also accepted, duplicates collapse). Each entry uses the metadata-only `head` path (GitHub contents API or a local dir; no clone, no scanners, no repo code) and shares its per-slug cache (`BEAGLE_HEAD_CACHE_TTL`, `--no-cache` bypasses; `--jobs N` parallelises fetches; results stay in listing order). An entry that cannot be fetched is `unknown` with the reason — **never GREEN** — and the JSON/markdown output says so. The gate fails (exit 1) only on an entry that is RED now and was not RED in `--baseline` (a previous gate JSON; without one, every RED is new); `--report-only` never fails. `--json` and `--markdown` produce the artifact and job summary; a reusable `.github/workflows/gate.yml` runs the same command from a pinned tools ref with no image or secrets.
 Exit code: 0 = GREEN, 1 = YELLOW, 2 = RED. Colour turns off when output isn't a terminal or `NO_COLOR` is set.
 
@@ -793,7 +989,7 @@ Retention: the badge branch keeps every `report-<sha>.json` and per-tag copy; no
      - MCP/plugin manifests that grant a shell, `/` or home filesystem access, `*` or `Bash(*)` permissions, `dangerously*` flags, remote servers or a runner that fetches and executes at launch (`npx -y`/`--yes`, `bunx`, `pnpm`/`yarn dlx`, `uvx`, `pipx run`, `docker run`).
      - Install hooks: npm pre/post/install, setup.py cmdclass and os.system, pyproject build hooks, devcontainer commands, VS Code folderOpen tasks, git hooks, Makefile.
      - Download-and-execute patterns: `curl|sh`, `wget|bash`, `base64 -d|sh`, eval/exec/loadstring of decoded blobs (including Lua/Luau `loadstring`), large base64 blobs.
-     - **Model-weight metadata**: reads the header of GGUF, safetensors, ONNX and other weight containers, never the payloads. For GGUF it audits `tokenizer.chat_template` (system-message injection, hidden Unicode, prompt-injection wording, or a shell/downloader command the model is told to print: `gguf-chat-template-command`, critical). Safetensors JSON headers are parsed, their tensor names and `__metadata__` keys/strings audited, and their structure validated against the reference loader (known dtype, byte-aligned shape/span, contiguous non-overlapping offsets, full payload coverage, duplicate JSON keys, `__metadata__` types): `safetensors-offsets`/`safetensors-span`/`safetensors-trailing-data` are high, `safetensors-name-invisible`/`safetensors-name-injection` are high. `config.json` `auto_map` (the repository Python `transformers` imports under `trust_remote_code`) is reported as `model-custom-code`, a `weight_map` index is reconciled with every shard (`safetensors-index-*`), and recognized configs are cross-checked against tensor shapes (`safetensors-config-mismatch`). Other containers get a bounded header sample. Chat templates stored beside the weights (`tokenizer_config.json`, `chat_template.jinja`, `*.j2`) are audited too (`chat-template-command`, critical). An unreadable/truncated header or an unmaterialized LFS pointer is a medium `gguf-metadata-*` / `safetensors-header-*` / `weight-metadata-*` finding, never a silent pass.
+     - **Model-weight metadata and payload**: reads the header of GGUF, safetensors, ONNX and other weight containers, and for local safetensors reads bounded deterministic payload windows (never loads or executes the model). For GGUF it audits `tokenizer.chat_template` (system-message injection, hidden Unicode, prompt-injection wording, or a shell/downloader command the model is told to print: `gguf-chat-template-command`, critical). Safetensors JSON headers are parsed, their tensor names and `__metadata__` keys/strings audited, and their structure validated against the reference loader (known dtype, byte-aligned shape/span, contiguous non-overlapping offsets, full payload coverage, duplicate JSON keys, `__metadata__` types): `safetensors-offsets`/`safetensors-span`/`safetensors-trailing-data` are high, `safetensors-name-invisible`/`safetensors-name-injection` are high. `config.json` `auto_map` (the repository Python `transformers` imports under `trust_remote_code`) is reported as `model-custom-code`, a `weight_map` index is reconciled with every shard (`safetensors-index-*`), and recognized configs are cross-checked against tensor shapes (`safetensors-config-mismatch`). Safetensors payload inspection (`safetensors-payload-*`, default 8 MiB per file via `BEAGLE_MODEL_PAYLOAD_MAX_BYTES`; `full` or a negative value reads all bytes) validates embedded executables, archives, compressed streams, pickles and scripts in raw bytes, byte lanes and low mantissa bit planes; flags NaN/Inf, NaN payload diversity, noncanonical BOOL values and non-positive multiplicative quant scales; detects exponent-field blobs that look like random/encrypted bytes rather than trained floats; and flags ZIP/PDF/TAR polyglot tails. Coverage, detector-limit notes and a full-pass per-file tensor manifest digest are reported as `safetensors-payload` info; header-only remote scans report `safetensors-payload-uninspected`. Other containers get a bounded header sample. Chat templates stored beside the weights (`tokenizer_config.json`, `chat_template.jinja`, `*.j2`) are audited too (`chat-template-command`, critical). An unreadable/truncated header or an unmaterialized LFS pointer is a medium `gguf-metadata-*` / `safetensors-header-*` / `weight-metadata-*` finding, never a silent pass.
      - Prebuilt binaries, and archives. Archives are **never extracted**: zip headers are read to spot password-protected or encrypted samples, which are flagged as uninspectable.
      - Build-time code beyond npm: setup.cfg/build.py/hatch_build.py fetch or subprocess, `build.rs`, `//go:generate` with curl/sh, node-gyp actions, unknown pyproject `build-backend`, curl/base64/nc in Makefile/justfile.
      - GitHub Actions: pwn-request (`pull_request_target`/`workflow_run` + PR head checkout), other privileged triggers, secrets echoed, `curl|sh`, write permissions, actions not pinned to a commit SHA.
@@ -862,13 +1058,14 @@ python3 tests/test_fuzz.py                      # bounded Hypothesis targets (10
 python3 tests/test_rule_fixtures.py             # every declared rule fires on its trap and stays silent on control-clean
 ```
 
-CI enforces all of it. `main` is protected by a ruleset: a pull request and the checks
-below are required, direct and force pushes are refused, and history stays linear.
+CI enforces all of it. `main` is protected by a ruleset: a pull request and the required
+checks (`offline`, `packaging-macos`, `workflow-lint`, `shellcheck`, `self-scan`,
+`gate / gate`) are required, direct and force pushes are refused, and history stays linear.
 
 | Workflow | Trigger | What it runs |
 |---|---|---|
-| `ci.yml` | every push / PR | `py_compile`, full `ruff` lint + `ruff format --check`, `mypy`, `actionlint`, `zizmor`, `shellcheck`, a self-scan of this repository, `tests/run_tests.sh --offline` with a 70% coverage floor, and the 3.11 matrix (hermetic: no image, no network scanners) |
-| `dependency-review.yml` | PR | fails when the PR adds a dependency with a known vulnerability |
+| `ci.yml` | every push / PR | `py_compile`, full `ruff` lint + `ruff format --check`, `mypy`, `actionlint`, `zizmor`, `shellcheck`, a self-scan of this repository, `tests/run_tests.sh --offline` with a 70% coverage floor, and the 3.11 matrix on push to `main`, merge-queue entries and manual dispatch only (hermetic: no image, no network scanners) |
+| `dependency-review.yml` | PR touching dependency manifests or workflows | fails when the PR adds a dependency with a known vulnerability |
 | `toolchain.yml` | Dockerfile/constraints/lock/scanner changes | builds the image and asserts the pinned toolchain and identical `meta.tools` across runs |
 | `arch.yml` | scanner, Dockerfile, rule or fixture changes | builds the image for amd64 and arm64 (QEMU), scans the same fixture on both and fails unless the normalized core and `meta.tools` are equal |
 | `sarif.yml` | scanner or fixture changes | exports a fixture report as SARIF, uploads it to code scanning twice and fails if the second upload duplicates alerts |
