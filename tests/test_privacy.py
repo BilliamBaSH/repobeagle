@@ -231,8 +231,10 @@ check("own host match", rb._is_own("www.widget.dev", {"widget.dev"}))
 check("foreign host mismatch", not rb._is_own("api.other.dev", {"widget.dev"}))
 
 check("expiry RFC date", rb._expiry_days("Wed, 21 Oct 2015 07:28:00 GMT") < 0)
-check("expiry ISO date", rb._expiry_days("2027-01-01T00:00:00Z") > 0)
-check("expiry epoch", rb._expiry_days("1798761600") > 0)
+# Pinned, or these two start failing once the date in them has passed.
+with patch.dict(os.environ, BEAGLE_TODAY="2026-11-29"):
+    check("expiry ISO date", rb._expiry_days("2027-01-01T00:00:00Z") > 0)
+    check("expiry epoch", rb._expiry_days("1798761600") > 0)
 check("expiry invalid", rb._expiry_days("not a date") is None)
 
 check("ip header cf", bool(rb.IP_LOG_RE.search('headers.get("CF-Pseudo-IPv4")')))
