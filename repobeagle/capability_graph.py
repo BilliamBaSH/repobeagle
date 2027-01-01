@@ -118,6 +118,10 @@ LANG_BY_EXT = {
     ".cpp": "cpp",
     ".cxx": "cpp",
     ".hpp": "cpp",
+    ".hh": "cpp",
+    ".cu": "cpp",
+    ".cuh": "cpp",
+    ".blood": "blood",
     ".zig": "zig",
     ".lua": "lua",
     ".luau": "lua",
@@ -651,6 +655,8 @@ def _resolve_local_import(root: Path, relpath: str, spec: str, lang: str | None)
                 base / "index.tsx",
             ]
         )
+    elif lang in ("c", "cpp"):
+        candidates = [base_file.parent / spec, root / spec]
     elif spec.startswith("."):
         base = base_file.parent / spec
         candidates = [
@@ -675,6 +681,9 @@ def _resolve_local_import(root: Path, relpath: str, spec: str, lang: str | None)
             rel = resolved.relative_to(root).as_posix()
         except (OSError, ValueError):
             continue
+        if lang in ("c", "cpp"):
+            # The including file's directory wins over the repository root, as in a compiler.
+            return rel
         if rel not in found:
             found.append(rel)
     if len(found) == 1:
@@ -873,6 +882,7 @@ def build_capability_graph(
                 "zig": "zig",
                 "c": "cc",
                 "cpp": "c++",
+                "blood": "blood",
             }[lang]
             iid = f"interpreter:{interp}"
             graph.add_node(iid, "interpreter", interp)

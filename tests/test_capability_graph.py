@@ -523,4 +523,77 @@ with tempfile.TemporaryDirectory() as td:
         events,
     )
 
+# CUDA and Blood map to their language and interpreter without crashing.
+with tempfile.TemporaryDirectory() as td:
+    td = Path(td)
+    tree(
+        td,
+        {
+            "kernel.cu": '#include "k.cuh"\nsystem("echo hi");\n',
+            "k.cuh": "// helper header\n",
+            "main.blood": (
+                'std.sys.Process.run(std.sys.command("echo"))?\n'
+                'std.sys.Fs.write_atomic("out", data)?\n'
+                "sql.exec(query)?\n"
+            ),
+        },
+    )
+    d = cg.build_capability_graph(td).to_dict()
+    nodes = {n["id"]: n for n in d["nodes"]}
+    check(
+        "CUDA source and header are cpp artifacts",
+        nodes.get("artifact:kernel.cu", {}).get("attrs", {}).get("lang") == "cpp"
+        and nodes.get("artifact:k.cuh", {}).get("attrs", {}).get("lang") == "cpp",
+    )
+    check(
+        "Blood source is a blood artifact",
+        nodes.get("artifact:main.blood", {}).get("attrs", {}).get("lang") == "blood",
+    )
+    check(
+        "CUDA and Blood interpreter nodes exist",
+        "interpreter:c++" in nodes and "interpreter:blood" in nodes,
+    )
+    check(
+        "CUDA and Blood artifacts invoke their interpreters",
+        any(
+            e["src"] == "artifact:kernel.cu"
+            and e["dst"] == "interpreter:c++"
+            and e["type"] == "invokes"
+            for e in d["edges"]
+        )
+        and any(
+            e["src"] == "artifact:main.blood"
+            and e["dst"] == "interpreter:blood"
+            and e["type"] == "invokes"
+            for e in d["edges"]
+        ),
+    )
+    check(
+        "CUDA include resolves to the local header",
+        [
+            e["dst"]
+            for e in d["edges"]
+            if e["src"] == "artifact:kernel.cu" and e["type"] == "imports"
+        ]
+        == ["artifact:k.cuh"],
+    )
+    blood_edges = {(e["type"], e["dst"]) for e in d["edges"] if e["src"] == "artifact:main.blood"}
+    check(
+        "Blood process and file writes are modelled, a library exec is not a dynamic call",
+        ("spawns", "action:spawns:Process.run(") in blood_edges
+        and ("writes", "resource:filesystem") in blood_edges
+        and not any("unresolved" in dst for _, dst in blood_edges),
+        blood_edges,
+    )
+
+# An include name the filesystem rejects must not abort the graph for the whole repository.
+with tempfile.TemporaryDirectory() as td:
+    td = Path(td)
+    tree(td, {"a.c": f'#include "{"a" * 300}"\n', "b.c": 'system("id");\n'})
+    d = cg.build_capability_graph(td).to_dict()
+    check(
+        "an overlong include does not hide other files' capabilities",
+        any(e["src"] == "artifact:b.c" and e["type"] == "spawns" for e in d["edges"]),
+    )
+
 sys.exit(fail)
