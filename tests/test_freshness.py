@@ -9,10 +9,12 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 import repobeagle as rb
+from repobeagle import fetch
 
 fail = 0
 
@@ -40,6 +42,24 @@ for bad in ("3x", "", "d", "-1d", "1.5d"):
     else:
         ok = False
     check(f"invalid duration rejected: {bad!r}", ok)
+
+# Only a local key skips the transparency log; a keyless signature must always be logged.
+for key, skips_log in (("cosign.key", True), (None, False)):
+    with (
+        mock.patch.object(fetch, "_ensure_cosign", return_value="cosign"),
+        mock.patch.object(
+            fetch.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "", "")
+        ) as signer,
+    ):
+        fetch.cosign_sign_blob("report.json", "report.sigstore.json", key)
+    argv = signer.call_args.args[0]
+    check(
+        f"{'key-based' if key else 'keyless'} signing transparency-log flags",
+        all(
+            (f in argv) is skips_log for f in ("--use-signing-config=false", "--tlog-upload=false")
+        ),
+        argv,
+    )
 
 now = 1_800_000_000
 old = {"scanned_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - 40 * 86400))}
@@ -165,30 +185,25 @@ def verify_report(meta, *extra):
             }
         )
     )
-    # A key-based sign-blob still uploads the entry to Rekor, which v1 answers with intermittent
-    # 500s (sigstore status); retry a bounded number of times instead of failing on the first.
-    for attempt in range(1, 4):
-        sign = subprocess.run(
-            [
-                cosign,
-                "sign-blob",
-                "--yes",
-                "--key",
-                str(keys / "cosign.key"),
-                "--bundle",
-                str(bundle),
-                str(report),
-            ],
-            capture_output=True,
-            text=True,
-            env=dict(os.environ, COSIGN_PASSWORD=""),
-        )
-        if sign.returncode == 0:
-            break
-        print(f"RETRY sign-blob ({attempt}/3): {(sign.stderr or sign.stdout).strip()[-200:]}")
-        time.sleep(5 * attempt)
-    else:
-        raise SystemExit(f"cosign sign-blob failed after 3 attempts: {sign.stderr[-400:]}")
+    sign = subprocess.run(
+        [
+            cosign,
+            "sign-blob",
+            "--yes",
+            "--key",
+            str(keys / "cosign.key"),
+            "--use-signing-config=false",
+            "--tlog-upload=false",
+            "--bundle",
+            str(bundle),
+            str(report),
+        ],
+        capture_output=True,
+        text=True,
+        env=dict(os.environ, COSIGN_PASSWORD=""),
+    )
+    if sign.returncode != 0:
+        raise SystemExit(f"cosign sign-blob failed: {(sign.stderr or sign.stdout)[-400:]}")
     r = subprocess.run(
         [
             sys.executable,
