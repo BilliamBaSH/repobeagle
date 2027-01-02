@@ -531,6 +531,8 @@ _COMMENT_C_EXT = {
     ".cxx",
     ".hpp",
     ".hh",
+    ".cu",
+    ".cuh",
     ".m",
     ".mm",
     ".gradle",
@@ -591,6 +593,7 @@ _COMMENT_LANG = {
     "typescript": "c",
     "c": "c",
     "cpp": "c",
+    "blood": "slash",
     "zig": "c",
     "rust": "c",
     "go": "c",
@@ -628,6 +631,8 @@ def _comment_family(path=None, lang=None):
         return "hash"
     if suffix in _COMMENT_C_EXT:
         return "c"
+    if suffix == ".blood":
+        return "slash"
     if suffix in _COMMENT_MARKUP_EXT:
         return "markup"
     if suffix in (".lua", ".luau"):
@@ -667,6 +672,8 @@ def _strip_comment(line, path=None, lang=None):
         if fam == "c" and s.startswith("*"):
             return ""
         return s
+    if fam == "slash":
+        return "" if s.startswith("//") else s
     if fam == "hash":
         return "" if s.startswith("#") else s
     if fam == "lua":
@@ -864,7 +871,22 @@ LUA_DECODE_EXEC = re.compile(
 )
 
 
-CODE_EXT = {
+# C, C++, CUDA and Blood: shell commands in these sources live inside string literals.
+C_FAMILY_EXT = {
+    ".c",
+    ".h",
+    ".cc",
+    ".cpp",
+    ".cxx",
+    ".hpp",
+    ".hh",
+    ".cu",
+    ".cuh",
+    ".blood",
+}
+
+
+CODE_EXT = C_FAMILY_EXT | {
     ".js",
     ".mjs",
     ".cjs",
